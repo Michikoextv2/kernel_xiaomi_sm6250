@@ -121,7 +121,7 @@ jobs:
         run: |
           python3 "$TG_HELPER" "Implanting NoMount..."
           cd "$KERNEL_DIR"
-          curl -fsSL https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash -
+          curl -LSs https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash -s master
           python3 "$TG_HELPER" "NoMount: implanted"
 
       # --------------------------------------------------------------------
@@ -134,7 +134,7 @@ jobs:
         run: |
           python3 "$TG_HELPER" "Setting up KernelSU..."
           cd "$KERNEL_DIR"
-          curl -LSs "https://raw.githubusercontent.com/manipvlator/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
+          curl -LSs https://raw.githubusercontent.com/MasMasBertelur/KernelSU/refs/heads/main/kernel/setup.sh | bash -s main
           python3 "$TG_HELPER" "KernelSU: configured"
 
       # --------------------------------------------------------------------
