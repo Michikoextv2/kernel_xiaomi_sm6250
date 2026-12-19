@@ -3,7 +3,7 @@
 # Target    : Redmi Note 9 Pro (miatoll)
 # Branch    : lineage-24.0
 # Runner    : ubuntu-24.04
-# Toolchain : FoxeClang v18.1.8 + FoxGCC ARM32 v17.0
+# Toolchain : AOSP Clang r614150 + FoxGCC ARM32 v17.0
 # ==============================================================================
 
 name: SuperCosmic Kernel
@@ -18,16 +18,153 @@ on:
       - ".github/**"
 
   workflow_dispatch:
+    inputs:
+      tag_suffix:
+        description: 'Tag suffix (optional, prevents same-day release overwrite, e.g. r2 / test)'
+        required: false
+        default: ''
+        type: string
+      thinlto:
+        description: 'Enable ThinLTO'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
 
 defaults:
   run:
     shell: bash
 
 jobs:
+  # ============================================================================
+  # JOB 0 — Create one Telegram live-tracker message
+  # ============================================================================
+  tracker:
+    name: Create Telegram Tracker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      message_id: ${{ steps.telegram.outputs.message_id }}
+      tg_mode: ${{ steps.telegram.outputs.tg_mode }}
+    env:
+      TG_CHAT_ID: "-1003641667794"
+      TG_THREAD_ID: "4123"
+      KERNEL_NAME: SuperCosmic
+    steps:
+      - name: Create Telegram live tracker message
+        id: telegram
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, json, html, urllib.request, urllib.parse
+
+          token = os.environ["TG_BOT_TOKEN"]
+          chat_id = os.environ["TG_CHAT_ID"]
+          thread_id = os.environ["TG_THREAD_ID"]
+          kernel = os.environ.get("KERNEL_NAME", "Kernel")
+          run_no = os.environ.get("GITHUB_RUN_NUMBER", "-")
+          ref = os.environ.get("GITHUB_REF_NAME", "-")
+
+          def esc(s):
+              return html.escape(str(s), quote=False)
+          def cut(s, w):
+              s = str(s)
+              return s if len(s) <= w else s[:w-1] + "…"
+
+          def render_std(nonksu, ksu, footer=None):
+              w = 58
+              top = "┌" + "─" * w + "┐"
+              sep = "├" + "─" * w + "┤"
+              mid = "├" + "─" * 10 + "┬" + "─" * (w - 11) + "┤"
+              bot = "└" + "─" * 10 + "┴" + "─" * (w - 11) + "┘"
+              title = cut(f" {kernel} Live Build", w).ljust(w)
+              hdr_l = " Variant".ljust(10)
+              hdr_r = " Status".ljust(w - 11)
+              def row(name, status):
+                  return "│" + cut(f" {name}", 10).ljust(10) + "│" + cut(f" {status}", w - 11).ljust(w - 11) + "│"
+              meta = cut(f" Branch: {ref}  Run: #{run_no}", w).ljust(w)
+              lines = [top, "│"+title+"│", sep, "│"+hdr_l+"│"+hdr_r+"│", mid,
+                       row("NonKSU", nonksu), row("KSU", ksu), sep, "│"+meta+"│", bot]
+              msg = "<b>⚡ " + esc(kernel) + " Build Tracker</b>\n<pre>" + esc("\n".join(lines)) + "</pre>"
+              if footer:
+                  msg += "\n<i>" + esc(footer) + "</i>"
+              return msg
+
+          def render_rich(nonksu, ksu, footer=None):
+              def row(label, value):
+                  return ("<tr><th align=\"left\">" + esc(label) + "</th><td>" + esc(value) + "</td></tr>")
+              h = "<table bordered>"
+              h += "<tr><th colspan=\"2\" align=\"center\">⚡ " + esc(kernel) + " Build Tracker</th></tr>"
+              h += row("NonKSU", nonksu)
+              h += row("KSU", ksu)
+              h += row("Branch", ref)
+              h += row("Run", "#" + str(run_no))
+              h += "</table>"
+              if footer:
+                  h += "<p>" + esc(footer) + "</p>"
+              return h
+
+          def api_post(method, payload):
+              data = urllib.parse.urlencode(payload).encode()
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/{method}",
+                  data=data,
+                  headers={"Content-Type": "application/x-www-form-urlencoded"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return json.loads(r.read().decode())
+              except Exception as e:
+                  try:
+                      body = e.read().decode()
+                      return json.loads(body)
+                  except Exception:
+                      return {"ok": False, "description": str(e)}
+
+          # Try rich mode first (like reference workflow), fallback to standard Bot API
+          mode = "std"
+          msg_id = None
+          rich_payload = {
+              "chat_id": chat_id,
+              "message_thread_id": thread_id,
+              "rich_message": json.dumps({"html": render_rich("⏳ Waiting", "⏳ Waiting"), "skip_entity_detection": True}),
+          }
+          res = api_post("sendRichMessage", rich_payload)
+          if res.get("ok"):
+              mode = "rich"
+              msg_id = str(res["result"]["message_id"])
+              print("mode=rich")
+          else:
+              print("rich mode unavailable, fallback to standard:", res.get("description"))
+              std_payload = {
+                  "chat_id": chat_id,
+                  "message_thread_id": thread_id,
+                  "text": render_std("⏳ Waiting", "⏳ Waiting"),
+                  "parse_mode": "HTML",
+                  "disable_web_page_preview": "true",
+              }
+              res = api_post("sendMessage", std_payload)
+              if not res.get("ok"):
+                  print(json.dumps(res))
+                  raise SystemExit(1)
+              mode = "std"
+              msg_id = str(res["result"]["message_id"])
+              print("mode=std")
+
+          print("message_id=" + msg_id)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("message_id=" + msg_id + "\n")
+              f.write("tg_mode=" + mode + "\n")
+          PYEOF
+
   # ============================================================================
   # JOB 1 — Compile both variants in parallel (matrix)
   # ============================================================================
@@ -63,36 +200,20 @@ jobs:
       DEFCONFIG: miatoll_defconfig
       ENABLE_KERNELSU: ${{ matrix.variant == 'KSU' && 'true' || 'false' }}
       VARIANT_LABEL: ${{ matrix.variant }}
-      TG_CHAT_ID: "-1003641667794"
-      TG_THREAD_ID: "4123"
-      TG_MSG_ID_FILE: ${{ github.workspace }}/tg_msg_id.txt
-      TG_HELPER: ${{ github.workspace }}/.tg_update.py
+      ENABLE_THINLTO: ${{ github.event.inputs.thinlto == 'true' && 'true' || 'false' }}
+      TAG_SUFFIX: ${{ github.event.inputs.tag_suffix || '' }}
 
     steps:
-      # --------------------------------------------------------------------
-      # Helper — base64-encoded to avoid YAML/shell colon quoting issues
-      # --------------------------------------------------------------------
-      - name: Write Telegram helper
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-        run: |
-          echo "IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwppbXBvcnQgb3MsIHN5cywgcmVxdWVzdHMKCnRva2VuICAgICA9IG9zLmVudmlyb25bIlRHX0JPVF9UT0tFTiJdCmNoYXRfaWQgICA9IG9zLmVudmlyb25bIlRHX0NIQVRfSUQiXQp0aHJlYWRfaWQgPSBvcy5lbnZpcm9uWyJUR19USFJFQURfSUQiXQptc2dfZmlsZSAgPSBvcy5lbnZpcm9uWyJUR19NU0dfSURfRklMRSJdCnZhcmlhbnQgICA9IG9zLmVudmlyb25bIlZBUklBTlRfTEFCRUwiXQprZXJuZWwgICAgPSBvcy5lbnZpcm9uLmdldCgiS0VSTkVMX05BTUUiLCAiS2VybmVsIikKc3RhdHVzICAgID0gIiAiLmpvaW4oc3lzLmFyZ3ZbMTpdKQoKdGV4dCA9ICgKICAgIGtlcm5lbCArICIgWyIgKyB2YXJpYW50ICsgIl1cbiIKICAgICJcbiIKICAgICJTdGF0dXMgIDogIiArIHN0YXR1cwopCgpiYXNlID0gImh0dHBzOi8vYXBpLnRlbGVncmFtLm9yZy9ib3QiICsgdG9rZW4KCm1zZ19pZCA9IE5vbmUKaWYgb3MucGF0aC5leGlzdHMobXNnX2ZpbGUpOgogICAgd2l0aCBvcGVuKG1zZ19maWxlKSBhcyBmOgogICAgICAgIGNvbnRlbnQgPSBmLnJlYWQoKS5zdHJpcCgpCiAgICAgICAgaWYgY29udGVudC5pc2RpZ2l0KCk6CiAgICAgICAgICAgIG1zZ19pZCA9IGludChjb250ZW50KQoKaWYgbXNnX2lkOgogICAgcmVzcCA9IHJlcXVlc3RzLnBvc3QoCiAgICAgICAgYmFzZSArICIvZWRpdE1lc3NhZ2VUZXh0IiwKICAgICAgICBkYXRhPXsiY2hhdF9pZCI6IGNoYXRfaWQsICJtZXNzYWdlX2lkIjogbXNnX2lkLCAidGV4dCI6IHRleHR9LAogICAgICAgIHRpbWVvdXQ9MzAsCiAgICApCmVsc2U6CiAgICByZXNwID0gcmVxdWVzdHMucG9zdCgKICAgICAgICBiYXNlICsgIi9zZW5kTWVzc2FnZSIsCiAgICAgICAgZGF0YT17ImNoYXRfaWQiOiBjaGF0X2lkLCAibWVzc2FnZV90aHJlYWRfaWQiOiB0aHJlYWRfaWQsICJ0ZXh0IjogdGV4dH0sCiAgICAgICAgdGltZW91dD0zMCwKICAgICkKICAgIHJlc3VsdCA9IHJlc3AuanNvbigpCiAgICBpZiByZXN1bHQuZ2V0KCJvayIpOgogICAgICAgIHdpdGggb3Blbihtc2dfZmlsZSwgInciKSBhcyBmOgogICAgICAgICAgICBmLndyaXRlKHN0cihyZXN1bHRbInJlc3VsdCJdWyJtZXNzYWdlX2lkIl0pKQoKcHJpbnQoIkhUVFAgIiArIHN0cihyZXNwLnN0YXR1c19jb2RlKSkK" | base64 -d > "$TG_HELPER"
-          chmod +x "$TG_HELPER"
-          python3 "$TG_HELPER" "Initializing build environment..."
-
       # --------------------------------------------------------------------
       # 0. Inject GH_PAT
       # --------------------------------------------------------------------
       - name: Configure git credentials
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
           git config --global credential.helper store
           echo "https://x-access-token:${{ secrets.GH_PAT }}@github.com" \
             > ~/.git-credentials
           git config --global url."https://x-access-token:${{ secrets.GH_PAT }}@github.com/".insteadOf \
             "https://github.com/"
-          python3 "$TG_HELPER" "Git credentials: configured"
 
       # --------------------------------------------------------------------
       # 1. Checkout kernel source
@@ -106,36 +227,22 @@ jobs:
           fetch-depth: 5
           path: kernel-source
 
-      - name: Notify checkout
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-        run: |
-          python3 "$TG_HELPER" "Kernel source: cloned"
-
       # --------------------------------------------------------------------
       # 1.5. Implant NoMount
       # --------------------------------------------------------------------
       - name: Implant NoMount
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
-          python3 "$TG_HELPER" "Implanting NoMount..."
           cd "$KERNEL_DIR"
-          curl -LSs https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash -s master
-          python3 "$TG_HELPER" "NoMount: implanted"
+          curl -LSs curl -LSs https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh | bash -s master
 
       # --------------------------------------------------------------------
       # 1.6. Setup KernelSU
       # --------------------------------------------------------------------
       - name: Setup KernelSU
         if: env.ENABLE_KERNELSU == 'true'
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
-          python3 "$TG_HELPER" "Setting up KernelSU..."
           cd "$KERNEL_DIR"
-          curl -LSs https://raw.githubusercontent.com/MasMasBertelur/KernelSU/refs/heads/main/kernel/setup.sh | bash -s main
-          python3 "$TG_HELPER" "KernelSU: configured"
+          curl -LSs "https://raw.githubusercontent.com/MasMasBertelur/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
 
       # --------------------------------------------------------------------
       # 2. Configure swap
@@ -154,41 +261,32 @@ jobs:
       # 3. Install build dependencies
       # --------------------------------------------------------------------
       - name: Install build dependencies
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
-          python3 "$TG_HELPER" "Installing build dependencies..."
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ca-certificates cpio curl \
             flex git jq libelf-dev libssl-dev \
             python3 python3-requests unzip xz-utils zstd ccache lz4 \
             rsync dwarves make libdw-dev pkg-config device-tree-compiler
-          python3 "$TG_HELPER" "Dependencies: installed"
 
       # --------------------------------------------------------------------
-      # 4. Restore / download FoxeClang
+      # 4. Restore / download AOSP Clang
       # --------------------------------------------------------------------
-      - name: Restore FoxeClang cache
+      - name: Restore AOSP Clang cache
         id: cache-clang
         uses: actions/cache@v4
         with:
           path: ${{ env.CLANG_DIR }}
-          key: FoxeClang-18.1.8-20260916
+          key: aosp-clang-r614150
 
-      - name: Download and extract FoxeClang
+      - name: Download and extract AOSP Clang
         if: steps.cache-clang.outputs.cache-hit != 'true'
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
-          python3 "$TG_HELPER" "Downloading FoxeClang v18.1.8..."
           mkdir -p "$CLANG_DIR"
-          curl -fSL --retry 3 -o foxe-clang.tar.zst \
-            "https://github.com/FoxMiko-Labs/FoxeClang/releases/download/v18.1.8-20260916/FoxeClang-18.1.8-20260916.tar.zst"
-          tar --use-compress-program=zstd -xf foxe-clang.tar.zst \
-            -C "$CLANG_DIR" --strip-components=1
-          rm -f foxe-clang.tar.zst
-          python3 "$TG_HELPER" "FoxeClang v18.1.8: ready"
+          curl -fSL --retry 3 -o aosp-clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz"
+          tar -xf aosp-clang.tar.gz -C "$CLANG_DIR"
+          rm -f aosp-clang.tar.gz
 
       # --------------------------------------------------------------------
       # 5. Restore / download FoxGCC ARM32
@@ -202,24 +300,18 @@ jobs:
 
       - name: Download and extract FoxGCC ARM32
         if: steps.cache-gcc32.outputs.cache-hit != 'true'
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
-          python3 "$TG_HELPER" "Downloading FoxGCC ARM32 v17.0..."
           mkdir -p "$GCC32_DIR"
           curl -fSL --retry 3 -o fox-gcc32.tar.zst \
             "https://github.com/FoxMiko-Labs/Fox-GCC/releases/download/v17.0-20260822/FoxGCC-17-arm-20260822.tar.zst"
           tar --use-compress-program=zstd -xf fox-gcc32.tar.zst \
             -C "$GCC32_DIR" --strip-components=1
           rm -f fox-gcc32.tar.zst
-          python3 "$TG_HELPER" "FoxGCC ARM32 v17.0: ready"
 
       # --------------------------------------------------------------------
       # 6. Validate toolchains
       # --------------------------------------------------------------------
       - name: Validate toolchains
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
           set -e
           if [[ ! -x "$CLANG_DIR/bin/clang" ]]; then
@@ -236,7 +328,6 @@ jobs:
           else
             echo "GCC32  : $GCC32_BIN"
           fi
-          python3 "$TG_HELPER" "Toolchains: validated"
 
       # --------------------------------------------------------------------
       # 7. Restore and configure ccache
@@ -245,10 +336,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-miatoll-${{ matrix.variant }}-${{ github.sha }}
+          key: ccache-surya-${{ matrix.variant }}-${{ github.sha }}
           restore-keys: |
-            ccache-miatoll-${{ matrix.variant }}-
-            ccache-miatoll-
+            ccache-surya-${{ matrix.variant }}-
+            ccache-surya-
             ccache-
 
       - name: Configure ccache
@@ -271,27 +362,66 @@ jobs:
             VARIANT_DISPLAY="Non-KSU"
           fi
 
-          ZIP_NAME="${KERNEL_NAME}-${VARIANT_LABEL}-${DATE_TAG}.zip"
+          # Optional suffix to avoid same-day tag collisions (from workflow_dispatch input)
+          SAFE_SUFFIX=""
+          if [[ -n "${TAG_SUFFIX:-}" ]]; then
+            SAFE_SUFFIX=$(echo "$TAG_SUFFIX" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')
+          fi
+          if [[ -n "$SAFE_SUFFIX" ]]; then
+            NAME_TAG="${DATE_TAG}-${SAFE_SUFFIX}"
+          else
+            NAME_TAG="${DATE_TAG}"
+          fi
+
+          ZIP_NAME="${KERNEL_NAME}-${VARIANT_LABEL}-${NAME_TAG}.zip"
 
           echo "DATE_TAG=${DATE_TAG}"               >> "$GITHUB_ENV"
+          echo "NAME_TAG=${NAME_TAG}"               >> "$GITHUB_ENV"
           echo "SHORT_SHA=${SHORT_SHA}"             >> "$GITHUB_ENV"
           echo "VARIANT_DISPLAY=${VARIANT_DISPLAY}" >> "$GITHUB_ENV"
           echo "ZIP_NAME=${ZIP_NAME}"               >> "$GITHUB_ENV"
           echo "ZIP_PATH=${GITHUB_WORKSPACE}/${ZIP_NAME}" >> "$GITHUB_ENV"
 
-          echo "date_tag=${DATE_TAG}"   >> "$GITHUB_OUTPUT"
+          echo "date_tag=${NAME_TAG}"   >> "$GITHUB_OUTPUT"
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      # --------------------------------------------------------------------
+      # 8.5. Apply ThinLTO config (optional)
+      # --------------------------------------------------------------------
+      - name: Apply ThinLTO config
+        if: env.ENABLE_THINLTO == 'true'
+        run: |
+          CFG="$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
+          echo "Enabling ThinLTO in $CFG"
+          # Ensure LTO_CLANG + THINLTO enabled and LTO_NONE disabled
+          for k in CONFIG_LTO_CLANG CONFIG_THINLTO; do
+            if grep -q "^# ${k} is not set" "$CFG"; then
+              sed -i "s/^# ${k} is not set/${k}=y/" "$CFG"
+            elif grep -q "^${k}=" "$CFG"; then
+              sed -i "s/^${k}=.*/${k}=y/" "$CFG"
+            else
+              echo "${k}=y" >> "$CFG"
+            fi
+          done
+          for k in CONFIG_LTO_NONE; do
+            if grep -q "^${k}=y" "$CFG"; then
+              sed -i "s/^${k}=y/# ${k} is not set/" "$CFG"
+            elif ! grep -q "^# ${k} is not set" "$CFG"; then
+              echo "# ${k} is not set" >> "$CFG"
+            fi
+          done
+          echo "ThinLTO config applied:"
+          grep -n "CONFIG_LTO_CLANG\|CONFIG_THINLTO\|CONFIG_LTO_NONE" "$CFG" || true
 
       # --------------------------------------------------------------------
       # 9. Build kernel
       # --------------------------------------------------------------------
       - name: Build kernel [${{ matrix.variant }}]
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
           echo "Device    : $TARGET_DEVICE"
           echo "Defconfig : $DEFCONFIG"
           echo "Variant   : $VARIANT_DISPLAY"
+          echo "ThinLTO   : ${ENABLE_THINLTO:-false}"
           echo "CPU cores : $(nproc --all)"
 
           if [[ ! -f "$KERNEL_DIR/buildci.sh" ]]; then
@@ -300,7 +430,6 @@ jobs:
             exit 1
           fi
 
-          python3 "$TG_HELPER" "Compiling kernel — this may take a while..."
           echo "BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
 
           chmod +x "$KERNEL_DIR/buildci.sh"
@@ -308,14 +437,11 @@ jobs:
           bash buildci.sh
 
           echo "BUILD_END=$(date +%s)" >> "$GITHUB_ENV"
-          python3 "$TG_HELPER" "Kernel: compiled successfully"
 
       # --------------------------------------------------------------------
       # 10. Verify kernel output
       # --------------------------------------------------------------------
       - name: Verify kernel output
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
           IMAGE="$KERNEL_DIR/out/arch/arm64/boot/Image.gz"
           if [[ ! -f "$IMAGE" ]]; then
@@ -323,7 +449,6 @@ jobs:
             exit 1
           fi
           echo "Kernel image : $(du -sh "$IMAGE" | cut -f1)"
-          python3 "$TG_HELPER" "Kernel image verified — packaging ZIP..."
 
       # --------------------------------------------------------------------
       # 11. Clone AnyKernel3
@@ -339,28 +464,16 @@ jobs:
       # --------------------------------------------------------------------
       - name: Package kernel ZIP
         id: package
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
           for img in Image.gz dtb.img dtbo.img; do
             src="$KERNEL_DIR/out/arch/arm64/boot/$img"
             if [[ -f "$src" ]]; then
-              cp "$src" "$AK3_DIR"
+              cp "$src" "$AK3_DIR/kernels"
               echo "Copied : $img"
             else
               echo "Skip   : $img (not found)"
             fi
           done
-
-          # Copy DTB ke AnyKernel3/dtb/
-          DTB_SRC="$KERNEL_DIR/out/arch/arm64/boot/dts/qcom/cust-atoll-ab.dtb"
-          DTB_DST="$AK3_DIR/dtb"
-          if [[ -f "$DTB_SRC" ]]; then
-            cp "$DTB_SRC" "$DTB_DST/"
-            echo "Copied : cust-atoll-ab.dtb -> AnyKernel3/dtb/"
-          else
-            echo "::warning::DTB not found: $DTB_SRC"
-          fi
 
           (
             cd "$AK3_DIR"
@@ -382,7 +495,6 @@ jobs:
           echo "build_duration=${BUILD_DURATION}" >> "$GITHUB_OUTPUT"
 
           echo "Packaged : ${ZIP_NAME} (${ZIP_SIZE})"
-          python3 "$TG_HELPER" "ZIP packaged (${ZIP_SIZE}) — waiting for release job..."
 
       # --------------------------------------------------------------------
       # 13. Upload ZIP as artifact (consumed by the release job)
@@ -394,17 +506,6 @@ jobs:
           path: ${{ env.ZIP_PATH }}
           retention-days: 1
 
-      # --------------------------------------------------------------------
-      # 13.1. Upload Telegram message_id so the release job can delete it
-      # --------------------------------------------------------------------
-      - name: Upload Telegram message_id artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tg-msg-id-${{ matrix.variant }}
-          path: ${{ github.workspace }}/tg_msg_id.txt
-          retention-days: 1
-          if-no-files-found: ignore
 
       # --------------------------------------------------------------------
       # 14. Show ccache stats
@@ -413,24 +514,232 @@ jobs:
         if: always()
         run: ccache --show-stats
 
-      # --------------------------------------------------------------------
-      # 15. Notify on failure
-      # --------------------------------------------------------------------
-      - name: Notify build failed
-        if: failure()
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-        run: |
-          python3 "$TG_HELPER" "FAILED — check Actions for details"
 
   # ============================================================================
   # JOB 2 — Create one unified GitHub Release after both variants finish
   # ============================================================================
+
+  # ============================================================================
+  # JOB 1.5 — Live Telegram tracker (polls GitHub Actions job status)
+  # ============================================================================
+  telegram-live:
+    name: Telegram Live Tracker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    needs: tracker
+    env:
+      TG_CHAT_ID: "-1003641667794"
+      TG_THREAD_ID: "4123"
+      MESSAGE_ID: ${{ needs.tracker.outputs.message_id }}
+      TG_MODE: ${{ needs.tracker.outputs.tg_mode }}
+      KERNEL_NAME: SuperCosmic
+    steps:
+      - name: Live tracking
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, json, time, html, urllib.request, urllib.parse
+
+          token = os.environ["TG_BOT_TOKEN"]
+          chat_id = os.environ["TG_CHAT_ID"]
+          message_id = os.environ["MESSAGE_ID"]
+          mode = os.environ.get("TG_MODE", "std")  # "rich" or "std"
+          kernel = os.environ.get("KERNEL_NAME", "Kernel")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          ref = os.environ.get("GITHUB_REF_NAME", "-")
+          run_no = os.environ.get("GITHUB_RUN_NUMBER", "-")
+          gh_token = os.environ["GH_TOKEN"]
+
+          api = f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
+          last = None
+
+          def esc(s):
+              return html.escape(str(s), quote=False)
+
+          def cut(s, w):
+              s = str(s)
+              return s if len(s) <= w else s[:w-1] + "…"
+
+          def fetch_jobs():
+              req = urllib.request.Request(api, headers={
+                  "Authorization": f"Bearer {gh_token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "actions-live-tracker",
+              })
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode())
+
+          def duration(started_at):
+              if not started_at:
+                  return ""
+              try:
+                  from datetime import datetime, timezone
+                  t = datetime.strptime(started_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                  s = int((datetime.now(timezone.utc) - t).total_seconds())
+              except Exception:
+                  return ""
+              if s < 0: s = 0
+              if s < 60: return f"{s}s"
+              if s < 3600: return f"{s//60}m {s%60:02d}s"
+              return f"{s//3600}h {(s%3600)//60:02d}m"
+
+          def step_status(job):
+              if not job:
+                  return "⏳ Waiting"
+              status = job.get("status")
+              conclusion = job.get("conclusion")
+              if status == "completed":
+                  if conclusion == "success":
+                      return "✅ Done"
+                  name = ""
+                  for st in (job.get("steps") or []):
+                      if st.get("conclusion") == "failure":
+                          name = (st.get("name") or "").strip()
+                          break
+                  name = name or (conclusion or "Failed")
+                  return "❌ " + cut(name, 42)
+              if status == "queued":
+                  return "⏳ Queued"
+              if status == "in_progress":
+                  for st in (job.get("steps") or []):
+                      if st.get("status") == "in_progress":
+                          n = (st.get("name") or "Running").strip()
+                          d = duration(st.get("started_at"))
+                          if d:
+                              return "🔄 " + cut(f"{d} {n}", 44)
+                          return "🔄 " + cut(n, 44)
+                  d = duration(job.get("started_at"))
+                  return "🔄 " + (f"Running ({d})" if d else "Running")
+              return "⏳ Waiting"
+
+          def render_std(nonksu, ksu, footer=None):
+              w = 58
+              top = "┌" + "─" * w + "┐"
+              sep = "├" + "─" * w + "┤"
+              mid = "├" + "─" * 10 + "┬" + "─" * (w - 11) + "┤"
+              bot = "└" + "─" * 10 + "┴" + "─" * (w - 11) + "┘"
+              title = cut(f" {kernel} Live Build", w).ljust(w)
+              hdr_l = " Variant".ljust(10)
+              hdr_r = " Status".ljust(w - 11)
+              def row(name, status):
+                  return "│" + cut(f" {name}", 10).ljust(10) + "│" + cut(f" {status}", w - 11).ljust(w - 11) + "│"
+              meta = cut(f" Branch: {ref}  Run: #{run_no}", w).ljust(w)
+              lines = [top, "│"+title+"│", sep, "│"+hdr_l+"│"+hdr_r+"│", mid,
+                       row("NonKSU", nonksu), row("KSU", ksu), sep, "│"+meta+"│", bot]
+              msg = "<b>⚡ " + esc(kernel) + " Build Tracker</b>\n<pre>" + esc("\n".join(lines)) + "</pre>"
+              if footer:
+                  msg += "\n<i>" + esc(footer) + "</i>"
+              return msg
+
+          def render_rich(nonksu, ksu, footer=None):
+              def row(label, value):
+                  return ("<tr><th align=\"left\">" + esc(label) + "</th><td>" + esc(value) + "</td></tr>")
+              h = "<table bordered>"
+              h += "<tr><th colspan=\"2\" align=\"center\">⚡ " + esc(kernel) + " Build Tracker</th></tr>"
+              h += row("NonKSU", nonksu)
+              h += row("KSU", ksu)
+              h += row("Branch", ref)
+              h += row("Run", "#" + str(run_no))
+              h += "</table>"
+              if footer:
+                  h += "<p>" + esc(footer) + "</p>"
+              return h
+
+          def api_post(method, payload):
+              data = urllib.parse.urlencode(payload).encode()
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/{method}",
+                  data=data,
+                  headers={"Content-Type": "application/x-www-form-urlencoded"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return json.loads(r.read().decode())
+              except Exception as e:
+                  try:
+                      body = e.read().decode()
+                      return json.loads(body)
+                  except Exception:
+                      return {"ok": False, "description": str(e)}
+
+          def edit_message(nonksu, ksu, footer=None):
+              global last
+              key = (nonksu, ksu, footer, mode)
+              if key == last:
+                  return
+              if mode == "rich":
+                  rich = json.dumps({"html": render_rich(nonksu, ksu, footer), "skip_entity_detection": True})
+                  res = api_post("editMessageText", {
+                      "chat_id": chat_id,
+                      "message_id": message_id,
+                      "rich_message": rich,
+                  })
+              else:
+                  res = api_post("editMessageText", {
+                      "chat_id": chat_id,
+                      "message_id": message_id,
+                      "text": render_std(nonksu, ksu, footer),
+                      "parse_mode": "HTML",
+                      "disable_web_page_preview": "true",
+                  })
+              if not res.get("ok"):
+                  desc = (res.get("description") or "").lower()
+                  if "message is not modified" in desc:
+                      last = key
+                      return
+                  print("telegram error:", res.get("description"))
+                  return
+              last = key
+
+          print("tracker mode:", mode)
+          # wait a bit for jobs to appear
+          time.sleep(5)
+          while True:
+              try:
+                  jobs = (fetch_jobs().get("jobs") or [])
+              except Exception as e:
+                  print("fetch error:", e)
+                  time.sleep(7)
+                  continue
+
+              nonksu_job = None
+              ksu_job = None
+              for j in jobs:
+                  name = j.get("name") or ""
+                  if name == "Build Kernel [NonKSU]":
+                      nonksu_job = j
+                  elif name == "Build Kernel [KSU]":
+                      ksu_job = j
+
+              nonksu_s = step_status(nonksu_job)
+              ksu_s = step_status(ksu_job)
+
+              nc = (nonksu_job or {}).get("conclusion")
+              kc = (ksu_job or {}).get("conclusion")
+              ns = (nonksu_job or {}).get("status")
+              ks = (ksu_job or {}).get("status")
+
+              done = ns == "completed" and ks == "completed" and nonksu_job and ksu_job
+              if done:
+                  if nc == "success" and kc == "success":
+                      edit_message(nonksu_s, ksu_s, "✅ All builds completed successfully.")
+                  else:
+                      edit_message(nonksu_s, ksu_s, "❌ One or more builds failed.")
+                  break
+
+              edit_message(nonksu_s, ksu_s)
+              time.sleep(7)
+          PYEOF
+
   release:
     name: Create Unified Release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    needs: build
+    needs: [build, tracker]
 
     permissions:
       contents: write
@@ -441,6 +750,8 @@ jobs:
       TARGET_DEVICE: "Redmi Note 9 Pro (miatoll)"
       DEFCONFIG: miatoll_defconfig
       KERNEL_NAME: SuperCosmic
+      MESSAGE_ID: ${{ needs.tracker.outputs.message_id }}
+      TG_MODE: ${{ needs.tracker.outputs.tg_mode }}
 
     steps:
       # --------------------------------------------------------------------
@@ -452,7 +763,7 @@ jobs:
           SHORT_SHA="${{ needs.build.outputs.short_sha }}"
 
           RELEASE_TAG="${DATE_TAG}-${SHORT_SHA}"
-          RELEASE_NAME="SuperPotato-${DATE_TAG}-${SHORT_SHA}"
+          RELEASE_NAME="SuperCosmic-${DATE_TAG}-${SHORT_SHA}"
           RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${RELEASE_TAG}"
 
           ZIP_NONKSU="${KERNEL_NAME}-NonKSU-${DATE_TAG}.zip"
@@ -465,6 +776,8 @@ jobs:
           echo "RELEASE_URL=${RELEASE_URL}"     >> "$GITHUB_ENV"
           echo "ZIP_NONKSU=${ZIP_NONKSU}"       >> "$GITHUB_ENV"
           echo "ZIP_KSU=${ZIP_KSU}"             >> "$GITHUB_ENV"
+          echo "THINLTO=${{ github.event.inputs.thinlto == 'true' && 'true' || 'false' }}" >> "$GITHUB_ENV"
+          echo "TAG_SUFFIX=${{ github.event.inputs.tag_suffix || '' }}" >> "$GITHUB_ENV"
 
       # --------------------------------------------------------------------
       # 2. Download both ZIPs and both message_id files
@@ -481,51 +794,9 @@ jobs:
           name: ${{ env.ZIP_KSU }}
           path: dist
 
-      - name: Download NonKSU Telegram message_id
-        uses: actions/download-artifact@v4
-        with:
-          name: tg-msg-id-NonKSU
-          path: tg-ids/NonKSU
-        continue-on-error: true
-
-      - name: Download KSU Telegram message_id
-        uses: actions/download-artifact@v4
-        with:
-          name: tg-msg-id-KSU
-          path: tg-ids/KSU
-        continue-on-error: true
 
       - name: List downloaded artifacts
-        run: ls -lh dist/ && find tg-ids/ -type f 2>/dev/null || true
-
-      # --------------------------------------------------------------------
-      # 3. Delete both live-status messages from Telegram
-      # --------------------------------------------------------------------
-      - name: Delete live-status Telegram messages
-        env:
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-        run: |
-          python3 - << 'PYEOF'
-          import os, glob, requests
-
-          token   = os.environ["TG_BOT_TOKEN"]
-          chat_id = os.environ["TG_CHAT_ID"]
-          base    = "https://api.telegram.org/bot" + token
-
-          # artifact download puts the file flat inside the named folder
-          for id_file in glob.glob("tg-ids/*/tg_msg_id.txt"):
-              content = open(id_file).read().strip()
-              print("Found id_file: " + id_file + " content: " + content)
-              if not content.isdigit():
-                  continue
-              msg_id = int(content)
-              resp = requests.post(
-                  base + "/deleteMessage",
-                  data={"chat_id": chat_id, "message_id": msg_id},
-                  timeout=30,
-              )
-              print("Deleted msg_id " + str(msg_id) + " — HTTP " + str(resp.status_code))
-          PYEOF
+        run: ls -lh dist/
 
       # --------------------------------------------------------------------
       # 4. Checkout kernel source (for commit log only, shallow)
@@ -576,9 +847,13 @@ jobs:
             echo "|-----------|-----------------------|"
             echo "| Branch    | \`lineage-24.0\`      |"
             echo "| Runner    | \`ubuntu-24.04\`      |"
-            echo "| Clang     | FoxeClang v18.1.8     |"
+            echo "| Clang     | AOSP Clang r614150    |"
             echo "| GCC ARM32 | FoxGCC v17.0-20260822 |"
             echo "| Defconfig | \`${DEFCONFIG}\`      |"
+            echo "| ThinLTO   | \`${THINLTO}\`          |"
+            if [[ -n "${TAG_SUFFIX:-}" ]]; then
+              echo "| Tag Suffix | \`${TAG_SUFFIX}\`    |"
+            fi
             echo ""
             echo "---"
             echo ""
@@ -621,36 +896,169 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # --------------------------------------------------------------------
-      # 7. Notify Telegram — release published
+      # 7. Update Telegram tracker — final result with download + KSU managers
       # --------------------------------------------------------------------
-      - name: Notify Telegram — release published
+      - name: Update Telegram tracker (final)
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
           python3 - << 'PYEOF'
-          import os, requests
+          import os, json, html, urllib.request, urllib.parse
 
-          token     = os.environ["TG_BOT_TOKEN"]
-          chat_id   = os.environ["TG_CHAT_ID"]
+          token = os.environ["TG_BOT_TOKEN"]
+          chat_id = os.environ["TG_CHAT_ID"]
           thread_id = os.environ["TG_THREAD_ID"]
+          message_id = os.environ.get("MESSAGE_ID", "").strip()
+          mode = os.environ.get("TG_MODE", "std").strip() or "std"
+          kernel = os.environ.get("KERNEL_NAME", "Kernel")
+          release_url = os.environ["RELEASE_URL"]
+          device = os.environ.get("TARGET_DEVICE", "-")
+          nonksu_size = os.environ.get("NONKSU_SIZE", "-")
+          ksu_size = os.environ.get("KSU_SIZE", "-")
+          ref = "lineage-24.0"
+          run_no = os.environ.get("GITHUB_RUN_NUMBER", "-")
 
-          text = (
-              "SuperCosmic Kernel - Release Published\n"
-              "\n"
-              "Device     : " + os.environ["TARGET_DEVICE"] + "\n"
-              "Non-KSU    : " + os.environ["NONKSU_SIZE"] + "\n"
-              "KernelSU   : " + os.environ["KSU_SIZE"] + "\n"
-              "Release    : " + os.environ["RELEASE_URL"]
-          )
+          managers = [
+              ("KSU Official", "https://t.me/KernelSU_group/3234"),
+              ("KernelSU-Next", "https://t.me/ksunext_ci"),
+              ("xxKSU", "https://github.com/backslashxx/KernelSU/releases"),
+              ("BakaSU", "https://t.me/BakaSU_Grp/4"),
+              ("FinaSU", "https://t.me/FinaSU"),
+              ("SukiSU", "https://t.me/Sukiksu/7114"),
+          ]
 
-          resp = requests.post(
-              "https://api.telegram.org/bot" + token + "/sendMessage",
-              data={
-                  "chat_id"           : chat_id,
-                  "message_thread_id" : thread_id,
-                  "text"              : text,
-              },
-              timeout=30,
-          )
-          print("HTTP status : " + str(resp.status_code))
+          def esc(s):
+              return html.escape(str(s), quote=False)
+          def cut(s, w):
+              s = str(s)
+              return s if len(s) <= w else s[:w-1] + "…"
+
+          def render_std():
+              w = 58
+              top = "┌" + "─" * w + "┐"
+              sep = "├" + "─" * w + "┤"
+              bot = "└" + "─" * w + "┘"
+              def row(label, value):
+                  text = f" {label:<9}: {value}"
+                  text = cut(text, w)
+                  return "│" + text.ljust(w) + "│"
+              title = cut(f" {kernel} Build Result", w).ljust(w)
+              lines = [
+                  top, "│"+title+"│", sep,
+                  row("Device", device),
+                  row("Branch", ref),
+                  row("Non-KSU", "✅ Done (" + nonksu_size + ")"),
+                  row("KSU", "✅ Done (" + ksu_size + ")"),
+                  row("Run", "#" + str(run_no)),
+                  sep,
+                  "│" + cut(" ✅ All builds completed", w).ljust(w) + "│",
+                  bot,
+              ]
+              msg = "<b>⚡ " + esc(kernel) + " Build Tracker</b>\n<pre>" + esc("\n".join(lines)) + "</pre>"
+              msg += "\n\n<b>⬇️ Download:</b> <a href=\"" + esc(release_url) + "\">GitHub Release</a>"
+              msg += "\n<b>📦 KSU Managers:</b>"
+              for name, url in managers:
+                  msg += "\n• <a href=\"" + esc(url) + "\">" + esc(name) + "</a>"
+              return msg
+
+          def render_rich():
+              def row(label, value):
+                  return "<tr><th align=\"left\">" + esc(label) + "</th><td>" + esc(value) + "</td></tr>"
+              h = "<table bordered>"
+              h += "<tr><th colspan=\"2\" align=\"center\">⚡ " + esc(kernel) + " Build Tracker</th></tr>"
+              h += row("Device", device)
+              h += row("NonKSU", "✅ Done (" + nonksu_size + ")")
+              h += row("KSU", "✅ Done (" + ksu_size + ")")
+              h += row("Branch", ref)
+              h += row("Run", "#" + str(run_no))
+              h += row("Status", "✅ All builds completed")
+              h += "</table>"
+              return h
+
+          def api_post(method, payload):
+              data = urllib.parse.urlencode(payload).encode()
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/{method}",
+                  data=data,
+                  headers={"Content-Type": "application/x-www-form-urlencoded"},
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return json.loads(r.read().decode())
+              except Exception as e:
+                  try:
+                      body = e.read().decode()
+                      return json.loads(body)
+                  except Exception:
+                      return {"ok": False, "description": str(e)}
+
+          def send_fallback(text, reply_markup=None):
+              payload = {
+                  "chat_id": chat_id,
+                  "message_thread_id": thread_id,
+                  "text": text,
+                  "parse_mode": "HTML",
+                  "disable_web_page_preview": "true",
+              }
+              if reply_markup:
+                  payload["reply_markup"] = json.dumps(reply_markup)
+              return api_post("sendMessage", payload)
+
+          # Inline keyboard for standard Bot API
+          keyboard = {
+              "inline_keyboard": [
+                  [{"text": "⬇️ Download (GitHub Release)", "url": release_url}],
+                  [
+                      {"text": "KSU Official", "url": managers[0][1]},
+                      {"text": "KernelSU-Next", "url": managers[1][1]},
+                  ],
+                  [
+                      {"text": "xxKSU", "url": managers[2][1]},
+                      {"text": "BakaSU", "url": managers[3][1]},
+                  ],
+                  [
+                      {"text": "FinaSU", "url": managers[4][1]},
+                      {"text": "SukiSU", "url": managers[5][1]},
+                  ],
+              ]
+          }
+
+          # Try to update the existing tracker message
+          if message_id:
+              if mode == "rich":
+                  # Rich mode: use rich_message + tg-button rows (reference style)
+                  btns = ""
+                  btns += '<tg-button-row><tg-button type="url" url="' + esc(release_url) + '" style="success">⬇ Download</tg-button></tg-button-row>'
+                  btns += '<tg-button-row><tg-button type="url" url="' + esc(managers[0][1]) + '" style="secondary">KSU Official</tg-button><tg-button type="url" url="' + esc(managers[1][1]) + '" style="secondary">KernelSU-Next</tg-button></tg-button-row>'
+                  btns += '<tg-button-row><tg-button type="url" url="' + esc(managers[2][1]) + '" style="secondary">xxKSU</tg-button><tg-button type="url" url="' + esc(managers[3][1]) + '" style="secondary">BakaSU</tg-button></tg-button-row>'
+                  btns += '<tg-button-row><tg-button type="url" url="' + esc(managers[4][1]) + '" style="secondary">FinaSU</tg-button><tg-button type="url" url="' + esc(managers[5][1]) + '" style="secondary">SukiSU</tg-button></tg-button-row>'
+                  rich = json.dumps({"html": render_rich() + btns, "skip_entity_detection": True})
+                  res = api_post("editMessageText", {
+                      "chat_id": chat_id,
+                      "message_id": message_id,
+                      "rich_message": rich,
+                  })
+                  print("rich edit:", res.get("ok"), res.get("description", ""))
+                  if res.get("ok"):
+                      raise SystemExit(0)
+                  # fallback to std edit
+                  mode = "std"
+
+              res = api_post("editMessageText", {
+                  "chat_id": chat_id,
+                  "message_id": message_id,
+                  "text": render_std(),
+                  "parse_mode": "HTML",
+                  "disable_web_page_preview": "true",
+                  "reply_markup": json.dumps(keyboard),
+              })
+              print("std edit:", res.get("ok"), res.get("description", ""))
+              if res.get("ok"):
+                  raise SystemExit(0)
+
+          # Fallback: send a new message
+          res = send_fallback(render_std(), keyboard)
+          print("send fallback:", res.get("ok"), res.get("description", ""))
+          if not res.get("ok"):
+              raise SystemExit(1)
           PYEOF

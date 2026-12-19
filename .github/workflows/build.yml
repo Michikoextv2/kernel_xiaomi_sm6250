@@ -3,7 +3,7 @@
 # Target    : Redmi Note 9 Pro (miatoll)
 # Branch    : lineage-24.0
 # Runner    : ubuntu-24.04
-# Toolchain : FoxeReborn v24.0 + FoxGCC ARM32 v17.0
+# Toolchain : AOSP Clang r614150 + FoxGCC ARM32 v17.0
 # ==============================================================================
 
 name: SuperPotato Kernel
@@ -30,6 +30,16 @@ on:
         options:
           - "true"
           - "false"
+      tag_suffix:
+        description: 'Tag suffix (optional, prevents same-day release overwrite, e.g. r2 / test)'
+        required: false
+        default: ''
+        type: string
+      thinlto:
+        description: 'Enable ThinLTO'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -65,6 +75,8 @@ jobs:
       DEFCONFIG: miatoll_defconfig
       TG_CHAT_ID: "-1003641667794"
       TG_THREAD_ID: "4123"
+      ENABLE_THINLTO: ${{ github.event.inputs.thinlto == 'true' && 'true' || 'false' }}
+      TAG_SUFFIX: ${{ github.event.inputs.tag_suffix || '' }}
 
     steps:
       # --------------------------------------------------------------------
@@ -116,24 +128,23 @@ jobs:
             rsync flex dwarves make libdw-dev pkg-config device-tree-compiler
 
       # --------------------------------------------------------------------
-      # 3. Restore FoxeClang cache
+      # 3. Restore AOSP Clang cache
       # --------------------------------------------------------------------
-      - name: Restore FoxeClang cache
+      - name: Restore AOSP Clang cache
         id: cache-clang
         uses: actions/cache@v4
         with:
           path: ${{ env.CLANG_DIR }}
-          key: foxe-clang-v24.0-20260822
+          key: aosp-clang-r614150
 
-      - name: Download and extract FoxeClang
+      - name: Download and extract AOSP Clang
         if: steps.cache-clang.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$CLANG_DIR"
-          curl -fSL --retry 3 -o foxe-clang.tar.zst \
-            "https://github.com/FoxMiko-Labs/FoxeClang/releases/download/v24.0-20260822/FoxeClang-24.0-20260822.tar.zst"
-          tar --use-compress-program=zstd -xf foxe-clang.tar.zst \
-            -C "$CLANG_DIR" --strip-components=1
-          rm -f foxe-clang.tar.zst
+          curl -fSL --retry 3 -o aosp-clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-r614150.tar.gz"
+          tar -xf aosp-clang.tar.gz -C "$CLANG_DIR"
+          rm -f aosp-clang.tar.gz
 
       # --------------------------------------------------------------------
       # 4. Restore FoxGCC ARM32 cache
@@ -199,21 +210,61 @@ jobs:
           CUSTOM_TAG="${{ github.event.inputs.release_tag }}"
           DATE_TAG=$(TZ=Asia/Jakarta date +%d%m%Y)
 
+          # Optional suffix to avoid same-day collisions (from workflow_dispatch input)
+          SAFE_SUFFIX=""
+          if [[ -n "${TAG_SUFFIX:-}" ]]; then
+            SAFE_SUFFIX=$(echo "$TAG_SUFFIX" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')
+          fi
+          if [[ -n "$SAFE_SUFFIX" ]]; then
+            NAME_TAG="${DATE_TAG}-${SAFE_SUFFIX}"
+          else
+            NAME_TAG="${DATE_TAG}"
+          fi
+
           if [[ -n "$CUSTOM_TAG" ]]; then
             RELEASE_TAG="$CUSTOM_TAG"
           else
-            RELEASE_TAG="$DATE_TAG"
+            RELEASE_TAG="$NAME_TAG"
           fi
 
           RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/${RELEASE_TAG}"
 
           echo "DATE_TAG=${DATE_TAG}"       >> "$GITHUB_ENV"
+          echo "NAME_TAG=${NAME_TAG}"       >> "$GITHUB_ENV"
           echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
           echo "RELEASE_URL=${RELEASE_URL}" >> "$GITHUB_ENV"
 
           echo "Date tag    : ${DATE_TAG}"
+          echo "Name tag    : ${NAME_TAG}"
           echo "Release tag : ${RELEASE_TAG}"
           echo "Release URL : ${RELEASE_URL}"
+
+      # --------------------------------------------------------------------
+      # 7.5. Apply ThinLTO config (optional)
+      # --------------------------------------------------------------------
+      - name: Apply ThinLTO config
+        if: env.ENABLE_THINLTO == 'true'
+        run: |
+          CFG="$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
+          echo "Enabling ThinLTO in $CFG"
+          for k in CONFIG_LTO_CLANG CONFIG_THINLTO; do
+            if grep -q "^# ${k} is not set" "$CFG"; then
+              sed -i "s/^# ${k} is not set/${k}=y/" "$CFG"
+            elif grep -q "^${k}=" "$CFG"; then
+              sed -i "s/^${k}=.*/${k}=y/" "$CFG"
+            else
+              echo "${k}=y" >> "$CFG"
+            fi
+          done
+          for k in CONFIG_LTO_NONE; do
+            if grep -q "^${k}=y" "$CFG"; then
+              sed -i "s/^${k}=y/# ${k} is not set/" "$CFG"
+            elif ! grep -q "^# ${k} is not set" "$CFG"; then
+              echo "# ${k} is not set" >> "$CFG"
+            fi
+          done
+          echo "ThinLTO config applied:"
+          grep -n "CONFIG_LTO_CLANG\|CONFIG_THINLTO\|CONFIG_LTO_NONE" "$CFG" || true
 
       # --------------------------------------------------------------------
       # 8. Build kernel
@@ -222,6 +273,7 @@ jobs:
         run: |
           echo "Device    : $TARGET_DEVICE"
           echo "Defconfig : $DEFCONFIG"
+          echo "ThinLTO   : ${ENABLE_THINLTO:-false}"
           echo "CPU cores : $(nproc --all)"
 
           if [[ ! -f "$KERNEL_DIR/buildci.sh" ]]; then
@@ -267,7 +319,7 @@ jobs:
       # --------------------------------------------------------------------
       - name: Package kernel ZIP
         run: |
-          ZIP_NAME="${KERNEL_NAME}-${DATE_TAG}.zip"
+          ZIP_NAME="${KERNEL_NAME}-${NAME_TAG}.zip"
           ZIP_PATH="${GITHUB_WORKSPACE}/${ZIP_NAME}"
 
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
@@ -320,8 +372,13 @@ jobs:
             BUILD_DURATION="$(( BUILD_DURATION_SEC / 60 ))m $(( BUILD_DURATION_SEC % 60 ))s"
           fi
 
+          TAG_SUFFIX_ROW=""
+          if [[ -n "${TAG_SUFFIX:-}" ]]; then
+            TAG_SUFFIX_ROW="| Tag Suffix | ${TAG_SUFFIX} |"
+          fi
+
           cat > "${GITHUB_WORKSPACE}/release_notes.md" << EOF
-          ## SuperPotato-${DATE_TAG}
+          ## SuperPotato-${NAME_TAG}
 
           ### Device
           - **Target:** ${TARGET_DEVICE}
@@ -336,11 +393,13 @@ jobs:
           |-----------|--------------------------|
           | Branch    | \`lineage-24.0\`         |
           | Runner    | \`ubuntu-24.04\`         |
-          | Clang     | FoxReborn v24.0-20260822 |
+          | Clang     | AOSP Clang r614150       |
           | GCC ARM32 | FoxGCC v17.0-20260822    |
           | Defconfig | \`${DEFCONFIG}\`         |
+          | ThinLTO   | ${ENABLE_THINLTO:-false} |
           | Duration  | ${BUILD_DURATION}        |
           | Size      | ${ZIP_SIZE}              |
+          ${TAG_SUFFIX_ROW}
 
           ---
           Built by [Michikoextv2](https://github.com/Michikoextv2)
@@ -366,7 +425,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: "SuperPotato-${{ env.DATE_TAG }}"
+          name: "SuperPotato-${{ env.NAME_TAG }}"
           body_path: ${{ github.workspace }}/release_notes.md
           files: ${{ env.ZIP_PATH }}
           draft: false
@@ -397,6 +456,7 @@ jobs:
               "✅ Build Completed\n"
               "\n"
               "Device   : {TARGET_DEVICE}\n"
+              "ThinLTO  : {THINLTO}\n"
               "Duration : {BUILD_DURATION}\n"
               "Size     : {ZIP_SIZE}\n"
               "\n"
@@ -412,6 +472,7 @@ jobs:
               TARGET_DEVICE  = os.environ["TARGET_DEVICE"],
               BUILD_DURATION = os.environ["BUILD_DURATION"],
               ZIP_SIZE       = os.environ["ZIP_SIZE"],
+              THINLTO        = os.environ.get("THINLTO", "false"),
               RELEASE_URL    = os.environ["RELEASE_URL"],
           )
 
