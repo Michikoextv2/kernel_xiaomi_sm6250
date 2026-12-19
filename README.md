@@ -1,5 +1,7 @@
 # Xiaomi Miatoll (sm6250) Custom Kernel
 
+[![Total Downloads](https://img.shields.io/github/downloads/Michikoextv2/kernel_xiaomi_sm6250/total?style=for-the-badge&label=Total%20Downloads)](https://github.com/Michikoextv2/kernel_xiaomi_sm6250/releases)
+
 This repository contains the custom kernel source code and releases for Xiaomi miatoll-platform devices (device codename: miatoll).
 
 ## Overview
